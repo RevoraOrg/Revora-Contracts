@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import sys
 
+import utils.transport
+import utils.session
 WASM_MAGIC = b"\x00asm"
 EXPORT_SECTION_ID = 7
 FUNC_EXPORT_KIND = 0x00
