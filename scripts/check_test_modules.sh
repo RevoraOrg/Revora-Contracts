@@ -36,7 +36,6 @@ ALLOWLIST=(
     "src/audit_summary_tests.rs"
     "src/chunking_tests.rs"
     "src/payout_test.rs"
-    "src/security_assertions_integration_tests.rs"
     "src/self_test.rs"
     "src/test_auth.rs"
     "src/test_blacklist_batch_prop.rs"

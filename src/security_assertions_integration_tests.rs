@@ -34,6 +34,7 @@ mod security_assertions_integration_tests {
         abort_handling, auth_boundaries, input_validation, safe_math, state_consistency,
     };
     use crate::RevoraError;
+    use soroban_sdk::{testutils::Address as _, Address, Env};
 
     // ─────────────────────────────────────────────────────────────────────────────
     // 1. OFFERING REGISTRATION FLOW TESTS
@@ -162,8 +163,9 @@ mod security_assertions_integration_tests {
         // Covers: state_consistency::assert_payment_token_matches
         // Invariant: payment token is immutable after first deposit.
 
-        let token1 = "token_address_001";
-        let token2 = "token_address_002";
+        let env = Env::default();
+        let token1 = Address::generate(&env);
+        let token2 = Address::generate(&env);
 
         // Acceptance: same token as first deposit
         assert!(
@@ -308,20 +310,15 @@ mod security_assertions_integration_tests {
     }
 
     #[test]
-    fn test_holder_claim_requires_pending_periods() {
-        // Covers: state_consistency::assert_no_pending_claims
-        // Invariant: NoPendingClaims is returned when has_pending=false (all claimed).
-        // Note: the function name is assert_no_pending_claims; it errors when
-        // has_pending=false (meaning there are no periods left to claim).
-
-        // Rejection: no pending periods (nothing to claim)
+    fn test_no_pending_claims_check_requires_all_periods_settled() {
+        // state_consistency::assert_no_pending_claims guards operations that
+        // require all periods to be settled. It rejects pending claims.
         assert_eq!(
-            state_consistency::assert_no_pending_claims(false),
+            state_consistency::assert_no_pending_claims(true),
             Err(RevoraError::NoPendingClaims),
-            "All periods already claimed"
+            "Unclaimed periods are still pending"
         );
-        // Acceptance: pending periods exist
-        assert!(state_consistency::assert_no_pending_claims(true).is_ok());
+        assert!(state_consistency::assert_no_pending_claims(false).is_ok());
     }
 
     #[test]
@@ -380,9 +377,10 @@ mod security_assertions_integration_tests {
         // Covers: auth_boundaries::assert_is_proposed_recipient
         // Invariant: only the proposed new issuer may accept the transfer.
 
-        let old_issuer = "issuer_current";
-        let new_issuer_proposed = "issuer_new_123";
-        let random_address = "random_signer";
+        let env = Env::default();
+        let old_issuer = Address::generate(&env);
+        let new_issuer_proposed = Address::generate(&env);
+        let random_address = Address::generate(&env);
 
         // Acceptance: proposed recipient accepts
         assert!(
@@ -425,13 +423,14 @@ mod security_assertions_integration_tests {
         // Covers: input_validation::assert_addresses_different
         // Invariant: proposing a transfer to the current issuer is a no-op and rejected.
 
-        let issuer = "issuer_abc";
+        let env = Env::default();
+        let issuer = Address::generate(&env);
         assert_eq!(
             input_validation::assert_addresses_different(&issuer, &issuer),
             Err(RevoraError::AdminRotationSameAddress),
             "Self-transfer must be rejected"
         );
-        let new_issuer = "issuer_xyz";
+        let new_issuer = Address::generate(&env);
         assert!(input_validation::assert_addresses_different(&issuer, &new_issuer).is_ok());
     }
 
@@ -487,15 +486,17 @@ mod security_assertions_integration_tests {
         // Covers: auth_boundaries::assert_is_proposed_admin
         // Invariant: only the proposed new admin may accept the rotation.
 
-        let current_admin = "admin_current";
-        let new_admin_proposed = "admin_new_456";
-        let attacker = "attacker_789";
+        let env = Env::default();
+        let current_admin = Address::generate(&env);
+        let new_admin_proposed = Address::generate(&env);
+        let attacker = Address::generate(&env);
 
         // Acceptance: proposed admin accepts
-        assert!(
-            auth_boundaries::assert_is_proposed_admin(&new_admin_proposed, &new_admin_proposed)
-                .is_ok()
-        );
+        assert!(auth_boundaries::assert_is_proposed_admin(
+            &new_admin_proposed,
+            &new_admin_proposed
+        )
+        .is_ok());
         // Rejection: attacker
         assert_eq!(
             auth_boundaries::assert_is_proposed_admin(&attacker, &new_admin_proposed),
@@ -527,17 +528,16 @@ mod security_assertions_integration_tests {
         // Covers: input_validation::assert_addresses_different
         // Invariant: rotating admin to the same address is a no-op and rejected.
 
-        let admin_address = "admin_123";
+        let env = Env::default();
+        let admin_address = Address::generate(&env);
         assert_eq!(
             input_validation::assert_addresses_different(&admin_address, &admin_address),
             Err(RevoraError::AdminRotationSameAddress),
             "Cannot rotate admin to same address"
         );
-        let different_address = "admin_456";
-        assert!(
-            input_validation::assert_addresses_different(&admin_address, &different_address)
-                .is_ok()
-        );
+        let different_address = Address::generate(&env);
+        assert!(input_validation::assert_addresses_different(&admin_address, &different_address)
+            .is_ok());
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
@@ -599,9 +599,7 @@ mod security_assertions_integration_tests {
         // remove an existing entry before retrying. Treating it as recoverable would
         // allow bypassing the guardrail.
 
-        assert!(!abort_handling::is_recoverable_error(
-            &RevoraError::BlacklistSizeLimitExceeded
-        ));
+        assert!(!abort_handling::is_recoverable_error(&RevoraError::BlacklistSizeLimitExceeded));
     }
 
     #[test]
@@ -636,15 +634,9 @@ mod security_assertions_integration_tests {
             "Overflow prevented in audit summary"
         );
         // Acceptance: within bounds
-        assert_eq!(
-            safe_math::safe_add(1_000_000_i128, 2_000_000_i128).unwrap(),
-            3_000_000_i128
-        );
+        assert_eq!(safe_math::safe_add(1_000_000_i128, 2_000_000_i128).unwrap(), 3_000_000_i128);
         // Boundary: exactly at max
-        assert_eq!(
-            safe_math::safe_add(i128::MAX, 0).unwrap(),
-            i128::MAX
-        );
+        assert_eq!(safe_math::safe_add(i128::MAX, 0).unwrap(), i128::MAX);
     }
 
     #[test]
@@ -652,10 +644,7 @@ mod security_assertions_integration_tests {
         // Covers: safe_math::safe_sub
         // Invariant: subtraction must not silently underflow.
 
-        assert_eq!(
-            safe_math::safe_sub(i128::MIN, 1),
-            Err(RevoraError::LimitReached)
-        );
+        assert_eq!(safe_math::safe_sub(i128::MIN, 1), Err(RevoraError::LimitReached));
         assert_eq!(safe_math::safe_sub(5_000, 2_000).unwrap(), 3_000);
         assert_eq!(safe_math::safe_sub(0, 0).unwrap(), 0);
     }
@@ -665,10 +654,7 @@ mod security_assertions_integration_tests {
         // Covers: safe_math::safe_mul
         // Invariant: multiplication must not silently overflow.
 
-        assert_eq!(
-            safe_math::safe_mul(i128::MAX, 2),
-            Err(RevoraError::LimitReached)
-        );
+        assert_eq!(safe_math::safe_mul(i128::MAX, 2), Err(RevoraError::LimitReached));
         assert_eq!(safe_math::safe_mul(100, 200).unwrap(), 20_000);
         assert_eq!(safe_math::safe_mul(0, i128::MAX).unwrap(), 0);
     }
@@ -678,10 +664,7 @@ mod security_assertions_integration_tests {
         // Covers: safe_math::safe_div
         // Invariant: division by zero must return an error, not panic.
 
-        assert_eq!(
-            safe_math::safe_div(1_000, 0),
-            Err(RevoraError::LimitReached)
-        );
+        assert_eq!(safe_math::safe_div(1_000, 0), Err(RevoraError::LimitReached));
         assert_eq!(safe_math::safe_div(1_000, 10).unwrap(), 100);
         assert_eq!(safe_math::safe_div(0, 1).unwrap(), 0);
     }
@@ -847,26 +830,28 @@ mod security_assertions_integration_tests {
 
         // ── Step 3: Holder claims revenue ─────────────────────────────────────
         // assert_offering_exists, assert_valid_share_bps, assert_holder_not_blacklisted,
-        // assert_no_pending_claims, safe_compute_share
+        // safe_compute_share; assert_no_pending_claims once all claims are settled
         assert!(state_consistency::assert_offering_exists(&offering).is_ok());
         assert!(input_validation::assert_valid_share_bps(5000).is_ok());
         assert!(state_consistency::assert_holder_not_blacklisted(false).is_ok());
-        assert!(state_consistency::assert_no_pending_claims(true).is_ok());
         let payout = safe_math::safe_compute_share(10_000_i128, 5000).unwrap();
         assert_eq!(payout, 5_000);
         assert!(payout <= 10_000_i128);
+        assert!(state_consistency::assert_no_pending_claims(false).is_ok());
 
         // ── Step 4: Propose issuer transfer ───────────────────────────────────
         // assert_no_transfer_pending, assert_addresses_different
         assert!(state_consistency::assert_no_transfer_pending(false).is_ok());
-        assert!(input_validation::assert_addresses_different(&"issuer_a", &"issuer_b").is_ok());
+        let env = Env::default();
+        let issuer = Address::generate(&env);
+        let proposed_issuer = Address::generate(&env);
+        assert!(input_validation::assert_addresses_different(&issuer, &proposed_issuer).is_ok());
 
         // ── Step 5: Accept issuer transfer ────────────────────────────────────
         // assert_transfer_pending, assert_is_proposed_recipient
         assert!(state_consistency::assert_transfer_pending(true).is_ok());
-        assert!(
-            auth_boundaries::assert_is_proposed_recipient(&"issuer_b", &"issuer_b").is_ok()
-        );
+        assert!(auth_boundaries::assert_is_proposed_recipient(&proposed_issuer, &proposed_issuer)
+            .is_ok());
     }
 
     #[test]

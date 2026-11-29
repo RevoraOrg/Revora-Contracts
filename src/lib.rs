@@ -442,6 +442,8 @@ mod normalize_share_tests;
 #[cfg(test)]
 mod proptest_helpers;
 #[cfg(test)]
+mod security_assertions_integration_tests;
+#[cfg(test)]
 mod test_accrual_overflow;
 #[cfg(test)]
 mod test_accrual_reconciliation_prop;
