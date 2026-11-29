@@ -36,7 +36,6 @@ ALLOWLIST=(
     "src/invalid_amount_matrix_tests.rs"
     "src/normalize_share_tests.rs"
     "src/payout_test.rs"
-    "src/security_assertions_integration_tests.rs"
     "src/self_test.rs"
     "src/test_accrual_ledger.rs"
     "src/structured_error_tests.rs"
