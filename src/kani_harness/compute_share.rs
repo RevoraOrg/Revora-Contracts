@@ -1,11 +1,26 @@
 #![allow(unexpected_cfgs)]
 //! Kani bounded verification for `compute_share` rounding invariants (Issue #465).
 //!
+//! ## How to run
+//!
+//! ```sh
+//! # Symbolic proofs (requires the Kani toolchain; not run in default CI):
+//! cargo kani --features kani
+//!
+//! # Concrete shims that mirror every proof (run in ordinary CI, no Kani needed):
+//! cargo test --lib kani_harness
+//! ```
+//!
+//! The proofs live in `#[cfg(kani)] mod proofs` at the bottom of this file, so
+//! `cargo test` / default CI are unaffected. `Cargo.toml` declares the `kani`
+//! feature and `[package.metadata.kani] unwind = 4`; each harness also carries
+//! `#[kani::unwind(4)]` for consistency.
+//!
 //! ## Verified domain
 //!
 //! | Parameter | Range |
 //! |-----------|-------|
-//! | `amount`  | `[-2^32, 2^32]` |
+//! | `amount`  | `[-2^32, 2^32]` (bounded harnesses) or full `i128` (no-panic harness) |
 //! | `bps`     | `[0, 10_000]` |
 //!
 //! ## Core invariant (tolerance form)
@@ -19,13 +34,40 @@
 //! ```
 //!
 //! where `rounding_dust = amount * bps - result * 10_000` captures the sub-unit residue
-//! after the selected rounding mode is applied.
+//! after the selected rounding mode is applied. In issue shorthand this is the
+//! "share + dust == amount" reconstruction: `share_and_dust` returns `(share, dust)`
+//! with `share * BPS_DENOM + dust == amount * bps` (scaled by `BPS_DENOM`, not a
+//! bare `share + dust == amount`).
+//!
+//! ## Proved properties
+//!
+//! | # | Property | Harness |
+//! |---|----------|---------|
+//! | 1 | `result ∈ [0, amount]` for `amount >= 0`, `bps <= 10_000` | `result_in_zero_to_amount_for_nonnegative_amount` |
+//! | 2 | `share * 10_000 + dust == amount * bps` for `share_and_dust` | `truncation_dust_invariant`, `round_half_up_dust_invariant` |
+//! | 3 | Monotonic in `bps` for fixed `amount` | `monotonic_in_bps_*_positive_amount`, `monotonic_in_bps_*_negative_amount` |
+//! | 4 | No panic for any `i128` `amount` (incl. `i128::MAX`/`MIN`) | `no_panic_for_any_i128_amount` |
+//! | 5 | Bounds `result ∈ [min(0, amount), max(0, amount)]` | `bounds_invariant_both_modes` |
+//! | 6 | `RoundHalfUp >= Truncation` for positive amounts | `round_half_up_gte_truncation_for_positive_amounts` |
+//! | 7 | `bps == 10_000` returns `amount` exactly | `full_bps_returns_amount` |
+//!
+//! Monotonicity uses fixed representative amounts (`±10_001`, exercising both
+//! quotient and remainder paths) with fully symbolic ordered `bps`. A fully
+//! symbolic `amount` together with two symbolic `bps` values exceeds
+//! practical CBMC runtimes for 128-bit division; the concrete
+//! `monotonic_in_bps_*` cargo tests extend the grid to `i128::MAX`/`MIN`.
 //!
 //! ## Out-of-domain security note (`i128::MIN`)
 //!
 //! `i128::MIN * 10_000` overflows `i128` on the naive multiply path. The production
 //! implementation uses quotient/remainder decomposition instead. See
 //! `naive_product_or_panic` and `test_compute_share_invariants::i128_min_naive_multiply_documented_panic`.
+//!
+//! The no-panic harness (`no_panic_for_any_i128_amount`) covers `compute_share`
+//! only. `share_and_dust` intentionally uses the naive `amount * bps` multiply and
+//! *does* panic for e.g. `i128::MIN` at full bps — that hazard is pinned by
+//! `share_and_dust_panics_on_the_naive_path_at_i128_min` and must never be routed
+//! through the production payout path.
 
 /// Basis-point denominator used by `compute_share`.
 pub const BPS_DENOM: i128 = 10_000;
@@ -137,6 +179,16 @@ pub fn share_and_dust(amount: i128, bps: u32, mode: RoundingMode) -> (i128, i128
 //   9. share_and_dust  — helper satisfies `result * BPS_DENOM + dust == product`.
 //  10. Rounding direction — RoundHalfUp ≥ Truncation for positive amounts;
 //                           RoundHalfUp ≤ Truncation for negative amounts.
+//  11. Non-negative bounds — result ∈ [0, amount] for `amount >= 0`
+//                           (shim for `result_in_zero_to_amount_for_nonnegative_amount`).
+//  12. Reconstruction (both modes) — `share * BPS_DENOM + dust == amount * bps`
+//                           (shim for the per-mode dust invariants).
+//  13. Monotonic in bps — share is non-decreasing in `bps` for `amount >= 0`
+//                           and non-increasing for `amount <= 0`
+//                           (shim for the `monotonic_in_bps_*` harnesses).
+//  14. No panic on extremes — `compute_share` never panics for any `i128`
+//                           `amount` incl. `i128::MAX`/`MIN`
+//                           (shim for `no_panic_for_any_i128_amount`).
 
 #[cfg(test)]
 mod tests {
@@ -532,6 +584,198 @@ mod tests {
             }
         }
     }
+
+    // ── 11. Non-negative bounds: result ∈ [0, amount] ────────────────────────
+    //
+    // Concrete shim for `result_in_zero_to_amount_for_nonnegative_amount`.
+
+    /// For `amount >= 0` and `bps <= MAX_BPS`: `0 <= result <= amount`.
+    #[test]
+    fn result_in_zero_to_amount_for_nonnegative() {
+        let amounts: &[i128] = &[
+            0,
+            1,
+            9_999,
+            10_000,
+            10_001,
+            1_000_000,
+            i128::MAX / 2,
+            i128::MAX - 1,
+            i128::MAX,
+        ];
+        let bps_values: &[u32] = &[0, 1, 100, 1_000, 5_000, 9_999, MAX_BPS];
+
+        for &amount in amounts {
+            for &bps in bps_values {
+                for mode in [RoundingMode::Truncation, RoundingMode::RoundHalfUp] {
+                    let result = compute_share(amount, bps, mode);
+                    assert!(
+                        result >= 0 && result <= amount,
+                        "{mode:?}: result {result} not in [0, {amount}] for bps={bps}"
+                    );
+                }
+            }
+        }
+    }
+
+    // ── 12. Reconstruction (both modes) ─────────────────────────────────────
+    //
+    // Concrete shim for the per-mode dust invariants
+    // (`truncation_dust_invariant` / `round_half_up_dust_invariant`).
+
+    /// `share * BPS_DENOM + dust == amount * bps` for both modes over a grid.
+    #[test]
+    fn share_and_dust_reconstruction_both_modes() {
+        let amounts: &[i128] = &[
+            -10_000, -9_999, -1, 0, 1, 4_999, 5_000, 9_999, 10_000, 123_456,
+        ];
+        let bps_values: &[u32] = &[0, 1, 97, 1_000, 5_000, 9_999, MAX_BPS];
+
+        for &amount in amounts {
+            for &bps in bps_values {
+                let product = amount * bps as i128;
+                for mode in [RoundingMode::Truncation, RoundingMode::RoundHalfUp] {
+                    let (share, dust) = share_and_dust(amount, bps, mode);
+                    assert_eq!(
+                        share * BPS_DENOM + dust,
+                        product,
+                        "{mode:?}: reconstruction failed for amount={amount}, bps={bps}"
+                    );
+                    if amount != 0 && bps != 0 {
+                        assert!(
+                            dust.abs() < BPS_DENOM,
+                            "{mode:?}: |dust| {dust} not < {BPS_DENOM} \
+                             for amount={amount}, bps={bps}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // ── 13. Monotonic in bps ────────────────────────────────────────────────
+    //
+    // Concrete shim for the `monotonic_in_bps_*` harnesses (fixed amounts
+    // `±10_001` symbolically in `bps`; this grid extends to extremes).
+
+    /// Share is non-decreasing in `bps` for `amount >= 0` and non-increasing
+    /// for `amount <= 0`, for both rounding modes.
+    #[test]
+    fn monotonic_in_bps_for_fixed_amount() {
+        let amounts: &[i128] = &[
+            0,
+            1,
+            3,
+            9_999,
+            10_000,
+            10_001,
+            123_456,
+            1_000_000,
+            i128::MAX / 2,
+            i128::MAX,
+            -1,
+            -3,
+            -9_999,
+            -10_000,
+            -10_001,
+            -123_456,
+            -1_000_000,
+            i128::MIN / 2,
+            i128::MIN + 1,
+            i128::MIN,
+        ];
+        // Ordered bps grid including the short-circuit (0) and full-share edges.
+        let bps_values: &[u32] = &[0, 1, 2, 97, 100, 1_000, 3_333, 5_000, 7_500, 9_999, MAX_BPS];
+
+        for &amount in amounts {
+            for mode in [RoundingMode::Truncation, RoundingMode::RoundHalfUp] {
+                let mut prev = compute_share(amount, bps_values[0], mode);
+                for &bps in &bps_values[1..] {
+                    let cur = compute_share(amount, bps, mode);
+                    if amount >= 0 {
+                        assert!(
+                            cur >= prev,
+                            "{mode:?}: not non-decreasing for amount={amount}: \
+                             {prev} (prev bps) > {cur} (bps={bps})"
+                        );
+                    } else {
+                        assert!(
+                            cur <= prev,
+                            "{mode:?}: not non-increasing for amount={amount}: \
+                             {prev} (prev bps) < {cur} (bps={bps})"
+                        );
+                    }
+                    prev = cur;
+                }
+            }
+        }
+    }
+
+    /// Consecutive-bps monotonicity over a dense small domain.
+    ///
+    /// Checking every consecutive pair implies every ordered pair
+    /// (`bps_lo <= bps_hi`) by transitivity, so this pins the same property
+    /// the symbolic harness proves with two arbitrary ordered `bps` values.
+    #[test]
+    fn monotonic_in_bps_consecutive_dense_domain() {
+        for amount in -200_i128..=200 {
+            for mode in [RoundingMode::Truncation, RoundingMode::RoundHalfUp] {
+                let mut prev = compute_share(amount, 0, mode);
+                for bps in 1..=MAX_BPS {
+                    let cur = compute_share(amount, bps, mode);
+                    if amount >= 0 {
+                        assert!(
+                            cur >= prev,
+                            "{mode:?}: monotonicity failed for amount={amount}, bps={bps}"
+                        );
+                    } else {
+                        assert!(
+                            cur <= prev,
+                            "{mode:?}: monotonicity failed for amount={amount}, bps={bps}"
+                        );
+                    }
+                    prev = cur;
+                }
+            }
+        }
+    }
+
+    // ── 14. No panic on extremes ────────────────────────────────────────────
+    //
+    // Concrete shim for `no_panic_for_any_i128_amount`. Reaching the assertions
+    // at all proves `compute_share` did not panic; the bounds check pins the
+    // clamp over the full `i128` range.
+
+    /// `compute_share` never panics for any `i128` amount incl. `MAX`/`MIN`.
+    #[test]
+    fn no_panic_for_extreme_amounts() {
+        let amounts: &[i128] = &[
+            i128::MAX,
+            i128::MIN,
+            i128::MAX - 1,
+            i128::MIN + 1,
+            i128::MAX / 2,
+            i128::MIN / 2,
+            0,
+            1,
+            -1,
+        ];
+        let bps_values: &[u32] = &[0, 1, 100, 5_000, 9_999, MAX_BPS, MAX_BPS + 1, u32::MAX];
+
+        for &amount in amounts {
+            for &bps in bps_values {
+                for mode in [RoundingMode::Truncation, RoundingMode::RoundHalfUp] {
+                    // Must not panic for any combination.
+                    let result = compute_share(amount, bps, mode);
+                    assert_bounds(
+                        result,
+                        amount,
+                        &format!("{mode:?}: amount={amount}, bps={bps}"),
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(kani)]
@@ -542,6 +786,31 @@ mod proofs {
         *amount = kani::any();
         *bps = kani::any();
         kani::assume(*amount >= -AMOUNT_ABS_BOUND && *amount <= AMOUNT_ABS_BOUND);
+        kani::assume(*bps <= MAX_BPS);
+    }
+
+    /// Two ordered `bps` values (`bps_lo <= bps_hi`, both `<= MAX_BPS`).
+    ///
+    /// Used by the monotonicity harnesses, which fix `amount` to a concrete
+    /// representative value and vary `bps` symbolically. Fixing `amount` makes
+    /// `q = amount / 10_000` and `r = amount % 10_000` constants, which keeps
+    /// CBMC tractable; a fully symbolic `amount` together with two symbolic
+    /// `bps` values exceeds practical CBMC runtimes for 128-bit division.
+    fn assume_two_ordered_bps(bps_lo: &mut u32, bps_hi: &mut u32) {
+        *bps_lo = kani::any();
+        *bps_hi = kani::any();
+        kani::assume(*bps_lo <= MAX_BPS);
+        kani::assume(*bps_hi <= MAX_BPS);
+        kani::assume(*bps_lo <= *bps_hi);
+    }
+
+    /// Unbounded `amount` (full `i128` range) with a valid `bps`.
+    ///
+    /// Used by the no-panic harness, which must cover `i128::MAX`/`i128::MIN`
+    /// and therefore cannot reuse the `[-2^32, 2^32]` bound.
+    fn assume_any_i128_amount(amount: &mut i128, bps: &mut u32) {
+        *amount = kani::any();
+        *bps = kani::any();
         kani::assume(*bps <= MAX_BPS);
     }
 
@@ -626,6 +895,130 @@ mod proofs {
         let round = compute_share(amount, bps, RoundingMode::RoundHalfUp);
         assert_eq!(trunc, amount);
         assert_eq!(round, amount);
+    }
+
+    /// `result ∈ [0, amount]` for `amount >= 0` and `bps <= 10_000` (both modes).
+    ///
+    /// This is the non-negative specialisation of `bounds_invariant_both_modes`,
+    /// stated in the exact form the money-moving primitive is specified in:
+    /// a non-negative revenue amount can never yield a negative share or a
+    /// share larger than the amount itself.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn result_in_zero_to_amount_for_nonnegative_amount() {
+        let mut amount = 0_i128;
+        let mut bps = 0_u32;
+        assume_bounded_inputs(&mut amount, &mut bps);
+        kani::assume(amount >= 0);
+
+        for mode in [RoundingMode::Truncation, RoundingMode::RoundHalfUp] {
+            let result = compute_share(amount, bps, mode);
+            assert!(result >= 0 && result <= amount);
+        }
+    }
+
+    /// Monotonic in `bps` for fixed positive `amount` (`Truncation` mode).
+    ///
+    /// For `bps_lo <= bps_hi` (both `<= 10_000`) and `amount = 10_001`:
+    /// `share(bps_lo) <= share(bps_hi)` (non-decreasing).
+    ///
+    /// `amount` is fixed to a concrete representative (`q = 1, r = 1`, so both
+    /// the quotient and remainder paths are exercised) while `bps` is fully
+    /// symbolic. This matches the issue's "for fixed amount" formulation and
+    /// keeps CBMC tractable; the `bps == 0` short-circuit (`share == 0`) is
+    /// the minimum for non-negative amounts. The companion harnesses cover
+    /// the negative amount and the other rounding mode, and the concrete
+    /// `monotonic_in_bps_*` cargo tests extend the grid to `i128::MAX`/`MIN`.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn monotonic_in_bps_truncation_positive_amount() {
+        let amount: i128 = 10_001;
+        let mut bps_lo = 0_u32;
+        let mut bps_hi = 0_u32;
+        assume_two_ordered_bps(&mut bps_lo, &mut bps_hi);
+
+        let share_lo = compute_share(amount, bps_lo, RoundingMode::Truncation);
+        let share_hi = compute_share(amount, bps_hi, RoundingMode::Truncation);
+        assert!(share_lo <= share_hi);
+    }
+
+    /// Monotonic in `bps` for fixed negative `amount` (`Truncation` mode).
+    ///
+    /// For `bps_lo <= bps_hi` and `amount = -10_001`:
+    /// `share(bps_lo) >= share(bps_hi)` (non-increasing, i.e. more negative
+    /// as the share grows). The `bps == 0` short-circuit (`share == 0`) is
+    /// the maximum for non-positive amounts.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn monotonic_in_bps_truncation_negative_amount() {
+        let amount: i128 = -10_001;
+        let mut bps_lo = 0_u32;
+        let mut bps_hi = 0_u32;
+        assume_two_ordered_bps(&mut bps_lo, &mut bps_hi);
+
+        let share_lo = compute_share(amount, bps_lo, RoundingMode::Truncation);
+        let share_hi = compute_share(amount, bps_hi, RoundingMode::Truncation);
+        assert!(share_lo >= share_hi);
+    }
+
+    /// Monotonic in `bps` for fixed positive `amount` (`RoundHalfUp` mode).
+    ///
+    /// See `monotonic_in_bps_truncation_positive_amount` for the property
+    /// statement; this is the same harness for the other rounding mode.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn monotonic_in_bps_round_half_up_positive_amount() {
+        let amount: i128 = 10_001;
+        let mut bps_lo = 0_u32;
+        let mut bps_hi = 0_u32;
+        assume_two_ordered_bps(&mut bps_lo, &mut bps_hi);
+
+        let share_lo = compute_share(amount, bps_lo, RoundingMode::RoundHalfUp);
+        let share_hi = compute_share(amount, bps_hi, RoundingMode::RoundHalfUp);
+        assert!(share_lo <= share_hi);
+    }
+
+    /// Monotonic in `bps` for fixed negative `amount` (`RoundHalfUp` mode).
+    ///
+    /// See `monotonic_in_bps_truncation_negative_amount` for the property
+    /// statement; this is the same harness for the other rounding mode.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn monotonic_in_bps_round_half_up_negative_amount() {
+        let amount: i128 = -10_001;
+        let mut bps_lo = 0_u32;
+        let mut bps_hi = 0_u32;
+        assume_two_ordered_bps(&mut bps_lo, &mut bps_hi);
+
+        let share_lo = compute_share(amount, bps_lo, RoundingMode::RoundHalfUp);
+        let share_hi = compute_share(amount, bps_hi, RoundingMode::RoundHalfUp);
+        assert!(share_lo >= share_hi);
+    }
+
+    /// No panic for any `i128` `amount` (including `i128::MAX`/`i128::MIN`).
+    ///
+    /// `compute_share` uses quotient/remainder decomposition with
+    /// `checked_mul`/`checked_add` saturating fallbacks and a final clamp, so
+    /// no arithmetic path can panic or wrap. Kani reports a panic as a proof
+    /// failure, so merely calling `compute_share` over the full symbolic
+    /// `i128` domain (with a valid `bps`) proves panic-freedom; the bounds
+    /// assertion additionally pins the clamp over the full range.
+    ///
+    /// Note: this harness must *not* call `share_and_dust`, whose naive
+    /// `amount * bps` multiply intentionally panics outside the bounded domain.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn no_panic_for_any_i128_amount() {
+        let mut amount = 0_i128;
+        let mut bps = 0_u32;
+        assume_any_i128_amount(&mut amount, &mut bps);
+
+        for mode in [RoundingMode::Truncation, RoundingMode::RoundHalfUp] {
+            let result = compute_share(amount, bps, mode);
+            let lo = core::cmp::min(0, amount);
+            let hi = core::cmp::max(0, amount);
+            assert!(result >= lo && result <= hi);
+        }
     }
 }
 // ---------------------------------------------------------------------------
