@@ -1,7 +1,28 @@
 //! Bounded Kani verification harnesses for `compute_share` rounding modes (Issue #465).
 //!
 //! Enabled only with `--features kani` so default `cargo test` / CI are unaffected.
-//! Proofs exhaustively cover `amount ∈ [-2^32, 2^32]` and `bps ∈ [0, 10_000]`.
+//! Proofs exhaustively cover `amount ∈ [-2^32, 2^32]` and `bps ∈ [0, 10_000]`,
+//! plus a full-`i128` no-panic harness for `compute_share`.
+//!
+//! ## How to run
+//!
+//! ```sh
+//! # Symbolic proofs (requires the Kani toolchain; not run in default CI):
+//! cargo kani --features kani
+//!
+//! # Concrete shims that mirror every proof (run in ordinary CI, no Kani needed):
+//! cargo test --lib kani_harness
+//! ```
+//!
+//! ## Proved properties (`compute_share`)
+//!
+//! - `result ∈ [0, amount]` for `amount >= 0`, `bps <= 10_000`.
+//! - `share_and_dust` reconstruction: `share * 10_000 + dust == amount * bps`.
+//! - Monotonic in `bps` for fixed `amount` (non-decreasing if `amount >= 0`,
+//!   non-increasing if `amount <= 0`).
+//! - No panic for any `i128` `amount` including `i128::MAX`/`i128::MIN`.
+//! - Bounds, rounding-direction, and full-share identities (see
+//!   `compute_share` module header for the harness table).
 
 #[cfg(any(feature = "kani", test))]
 pub mod compute_share;
