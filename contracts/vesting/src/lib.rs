@@ -358,17 +358,15 @@ impl VestingContract {
         }
     }
 
-    /// Return whether `holder` has no vesting schedule or is fully vested.
+    /// Return whether `holder` has a schedule that is fully vested.
     ///
-    /// Used by external contracts (e.g. the revenue-share contract) to decide
-    /// whether a holder may convert/transfer without an unvested schedule
-    /// blocking the operation. Returns `true` when there is no schedule on
-    /// record or when the vested amount has reached `total_amount`.
+    /// An unknown holder is not considered fully vested: callers can
+    /// distinguish an absent schedule from one that has completed.
     pub fn is_fully_vested(env: Env, holder: Address) -> bool {
         let schedule: Option<VestingSchedule> =
             env.storage().persistent().get(&VestingKey::Schedule(holder.clone()));
         match schedule {
-            None => true,
+            None => false,
             Some(schedule) => {
                 let now = env.ledger().timestamp();
                 let vested = compute_vested_amount(&schedule, now);
@@ -769,6 +767,7 @@ mod tests {
             &start_ts,
             &end_ts,
             &VestingCurve::Linear,
+            &0,
         );
 
         let trigger_id = symbol_short!("ipo");
@@ -810,7 +809,7 @@ mod tests {
 
         // Replay should fail with AlreadyAccelerated (107)
         let err = client.try_accelerate_vesting(&beneficiary, &trigger_id, &5000u32).unwrap_err();
-        assert_eq!(err.unwrap().unwrap(), VestingError::AlreadyAccelerated as u32);
+        assert_eq!(err.unwrap() as u32, VestingError::AlreadyAccelerated as u32);
     }
 
     #[test]
@@ -840,7 +839,7 @@ mod tests {
 
         // Acceleration > 10000 should fail with InvalidAccelerationBps (108)
         let err = client.try_accelerate_vesting(&beneficiary, &trigger_id, &10001u32).unwrap_err();
-        assert_eq!(err.unwrap().unwrap(), VestingError::InvalidAccelerationBps as u32);
+        assert_eq!(err.unwrap() as u32, VestingError::InvalidAccelerationBps as u32);
     }
 
     #[test]
@@ -913,7 +912,7 @@ mod tests {
         // At ts 149 (before start + cliff_secs)
         env.ledger().with_mut(|l| l.timestamp = 149);
         let claimable_err = client.try_vesting_claim(&beneficiary).unwrap_err();
-        assert_eq!(claimable_err.unwrap().unwrap(), VestingError::VestingCliffNotReached as u32);
+        assert_eq!(claimable_err.unwrap() as u32, VestingError::VestingCliffNotReached as u32);
 
         let progress = client.vested_progress_at(
             &VestingOfferingId { issuer: issuer.clone(), token: token.clone() },
@@ -941,14 +940,17 @@ mod tests {
     }
 
     #[test]
-    fn test_is_fully_vested_no_schedule_is_true() {
+    fn test_unknown_holder_getters_return_empty_values() {
         let env = Env::default();
         env.mock_all_auths();
         let contract_id = env.register_contract(None, VestingContract);
         let client = VestingContractClient::new(&env, &contract_id);
 
         let beneficiary = Address::generate(&env);
-        assert!(client.is_fully_vested(&beneficiary));
+        assert_eq!(client.get_vested_amount(&beneficiary), None);
+        assert_eq!(client.get_claimable_amount(&beneficiary), None);
+        assert_eq!(client.get_claimed_amount(&beneficiary), 0);
+        assert!(!client.is_fully_vested(&beneficiary));
     }
 
     #[test]
